@@ -50,6 +50,109 @@ function isValidTrialCode(code) {
   return new Date() <= new Date(expiry);
 }
 
+// ---------- Códigos Paddle ----------
+// IDs de transação do Paddle são minúsculos e sensíveis a maiúsculas
+// (txn_...), diferente dos códigos Hotmart (maiúsculos). Por isso a
+// canonicalização preserva txn_ em minúsculas e mantém o resto em
+// maiúsculas, como sempre foi.
+function canonicalizeCode(raw) {
+  var code = String(raw || "").trim();
+  if (/^txn_/i.test(code)) return code.toLowerCase();
+  return code.toUpperCase();
+}
+
+function isPaddleTransactionId(code) {
+  return /^txn_[0-9a-z]+$/.test(code);
+}
+
+var PADDLE_RECHECK_MS = 60 * 60 * 1000; // revalida no Paddle a cada 1h
+
+function paddlePriceIds() {
+  var fromList = (process.env.PADDLE_PRICE_IDS || "")
+    .split(",")
+    .map(function (value) { return value.trim(); })
+    .filter(Boolean);
+  if (fromList.length) return fromList;
+  var fromSingles = [process.env.PADDLE_PRICE_MONTHLY_ID, process.env.PADDLE_PRICE_ANNUAL_ID]
+    .map(function (value) { return (value || "").trim(); })
+    .filter(Boolean);
+  if (fromSingles.length) return fromSingles;
+  return ["pri_01m2n50m6khfancc413a5mtkpw", "pri_01m2n556x8h2cxaameae8g2p8r"];
+}
+
+function paddleApiBase() {
+  return (process.env.PADDLE_API_BASE || "https://api.paddle.com").replace(/\/+$/, "");
+}
+
+function paddleHeaders() {
+  return {
+    "Authorization": "Bearer " + process.env.PADDLE_API_KEY,
+    "Paddle-Version": "1",
+    "Content-Type": "application/json"
+  };
+}
+
+function collectPriceIds(transaction) {
+  var ids = [];
+  var items = (transaction && transaction.items) || [];
+  items.forEach(function (item) {
+    if (item && item.price && item.price.id) ids.push(item.price.id);
+    if (item && item.price_id) ids.push(item.price_id);
+  });
+  var lineItems = (transaction && transaction.details && transaction.details.line_items) || [];
+  lineItems.forEach(function (item) {
+    if (item && item.price_id) ids.push(item.price_id);
+  });
+  return ids;
+}
+
+// Retorna { outcome: "valid" | "invalid" | "unavailable", subscriptionId }
+async function verifyPaddleTransaction(transactionId) {
+  if (!process.env.PADDLE_API_KEY) return { outcome: "unavailable" };
+  var txResponse;
+  try {
+    txResponse = await fetch(paddleApiBase() + "/transactions/" + encodeURIComponent(transactionId), {
+      headers: paddleHeaders()
+    });
+  } catch (e) {
+    return { outcome: "unavailable" };
+  }
+  if (txResponse.status === 404 || txResponse.status === 400) return { outcome: "invalid" };
+  if (!txResponse.ok) return { outcome: "unavailable" };
+  var txBody;
+  try { txBody = await txResponse.json(); } catch (e) { return { outcome: "unavailable" }; }
+  var transaction = txBody && txBody.data;
+  if (!transaction) return { outcome: "unavailable" };
+  if (transaction.status !== "completed" && transaction.status !== "paid") {
+    return { outcome: "invalid" };
+  }
+  var allowedPrices = paddlePriceIds();
+  var priceIds = collectPriceIds(transaction);
+  var hasAllowedPrice = priceIds.some(function (id) { return allowedPrices.indexOf(id) !== -1; });
+  if (!hasAllowedPrice) return { outcome: "invalid" };
+  var subscriptionId = transaction.subscription_id || null;
+  if (subscriptionId) {
+    var subResponse;
+    try {
+      subResponse = await fetch(paddleApiBase() + "/subscriptions/" + encodeURIComponent(subscriptionId), {
+        headers: paddleHeaders()
+      });
+    } catch (e) {
+      return { outcome: "unavailable" };
+    }
+    if (subResponse.status === 404) return { outcome: "invalid" };
+    if (!subResponse.ok) return { outcome: "unavailable" };
+    var subBody;
+    try { subBody = await subResponse.json(); } catch (e) { return { outcome: "unavailable" }; }
+    var subscription = subBody && subBody.data;
+    if (!subscription) return { outcome: "unavailable" };
+    if (subscription.status !== "active" && subscription.status !== "trialing") {
+      return { outcome: "invalid" };
+    }
+  }
+  return { outcome: "valid", subscriptionId: subscriptionId };
+}
+
 exports.handler = async function (event) {
   var corsHeaders = {
     "Access-Control-Allow-Origin": "*",
@@ -71,19 +174,53 @@ exports.handler = async function (event) {
       code = "";
     }
   }
-  code = code.trim().toUpperCase();
+  code = canonicalizeCode(code);
   if (!code) {
     return { statusCode: 400, headers: corsHeaders, body: JSON.stringify({ valid: false, error: "missing code" }) };
   }
-  // 1) Confere o código privado e os códigos de teste antes do banco de dados.
+  var store = accessCodesStore();
+  // 1) Compras Paddle: o código é o ID da transação (txn_...).
+  if (isPaddleTransactionId(code)) {
+    var existingRaw = await store.get(code);
+    var existing = null;
+    if (existingRaw) {
+      try { existing = JSON.parse(existingRaw); } catch (e) { existing = null; }
+    }
+    var checkedAt = existing && existing.paddleCheckedAt ? new Date(existing.paddleCheckedAt).getTime() : 0;
+    var cacheFresh = existing && existing.provider === "paddle" && existing.status === "active" &&
+      checkedAt && (Date.now() - checkedAt) < PADDLE_RECHECK_MS;
+    if (cacheFresh) {
+      return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, plan: "paddle", provider: "paddle" }) };
+    }
+    var paddleResult = await verifyPaddleTransaction(code);
+    if (paddleResult.outcome === "unavailable") {
+      return { statusCode: 503, headers: corsHeaders, body: JSON.stringify({ valid: false, error: "provider_unavailable" }) };
+    }
+    if (paddleResult.outcome !== "valid") {
+      if (existingRaw) await store.delete(code);
+      return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: false }) };
+    }
+    var paddleRecord = {
+      provider: "paddle",
+      plan: "paddle",
+      status: "active",
+      subscriptionId: paddleResult.subscriptionId || null,
+      paddleCheckedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      monthKey: existing && existing.monthKey ? existing.monthKey : null,
+      videosThisMonth: existing && typeof existing.videosThisMonth === "number" ? existing.videosThisMonth : 0
+    };
+    await store.set(code, JSON.stringify(paddleRecord));
+    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, plan: "paddle", provider: "paddle" }) };
+  }
+  // 2) Confere o código privado e os códigos de teste antes do banco de dados.
   if (isValidPrivateAccessCode(code)) {
     return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, plan: "private" }) };
   }
   if (isValidTrialCode(code)) {
     return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, trial: true, plan: "trial" }) };
   }
-  // 2) Confere os códigos de compras reais (Hotmart), guardados no Blobs
-  var store = accessCodesStore();
+  // 3) Confere os códigos de compras reais (Hotmart), guardados no Blobs
   var raw = await store.get(code);
   if (!raw) {
     return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: false }) };

@@ -10,6 +10,14 @@ function accessCodesStore() {
 
 var MONTHLY_LIMIT = 1000;
 
+// IDs de transação do Paddle (txn_...) são minúsculos; os demais códigos
+// seguem em maiúsculas, como sempre. Mesma regra do verify-code.js.
+function canonicalizeCode(raw) {
+  var code = String(raw || "").trim();
+  if (/^txn_/i.test(code)) return code.toLowerCase();
+  return code.toUpperCase();
+}
+
 function isValidPrivateAccessCode(code) {
   var privateCodes = (process.env.VMP_PRIVATE_ACCESS_CODES || "")
     .split(",")
@@ -45,7 +53,7 @@ exports.handler = async function (event) {
     return { statusCode: 400, headers: corsHeaders, body: JSON.stringify({ error: "JSON inválido" }) };
   }
 
-  var code = (body.code || "").trim().toUpperCase();
+  var code = canonicalizeCode(body.code || "");
   var requested = parseInt(body.count, 10) || 0;
 
   if (!code || requested <= 0) {

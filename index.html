@@ -207,10 +207,10 @@
 <body>
   <div class="gate" id="gate">
     <h2>Video Matrix Pro</h2>
-    <p>Digite o código da sua compra (o código de transação que veio no seu recibo da Hotmart).</p>
+    <p>Digite o código da sua compra (código da Hotmart ou ID da transação Paddle, que começa com txn_).</p>
 
     <div style="display:flex; align-items:center; gap:8px; width:100%; max-width:280px; margin:0 auto 12px;">
-      <input type="password" id="gateInput" placeholder="Código da transação (ex: HP123456789012)" autocomplete="off" style="flex:1 1 auto; width:auto; max-width:none; min-width:0; padding:14px 16px; border-radius:12px; border:1px solid rgba(255,255,255,0.15); background:rgba(255,255,255,0.06); color:#fff; font-size:15px; text-align:center; outline:none; margin:0;" />
+      <input type="password" id="gateInput" placeholder="Código Hotmart ou txn_..." autocomplete="off" style="flex:1 1 auto; width:auto; max-width:none; min-width:0; padding:14px 16px; border-radius:12px; border:1px solid rgba(255,255,255,0.15); background:rgba(255,255,255,0.06); color:#fff; font-size:15px; text-align:center; outline:none; margin:0;" />
       <button type="button" id="gateToggleBtn" style="flex:0 0 auto; width:auto; max-width:none; background:none; border:none; box-shadow:none; padding:6px; margin:0; display:flex; align-items:center; justify-content:center; cursor:pointer;">
         <svg id="gateEyeIcon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
@@ -295,15 +295,29 @@
     gateEl.classList.remove("hidden");
   }
 
+  // IDs de transação do Paddle (txn_...) são minúsculos; os demais códigos
+  // seguem em maiúsculas, como sempre.
+  function canonicalizeCode(raw) {
+    var code = String(raw || "").trim();
+    if (/^txn_/i.test(code)) return code.toLowerCase();
+    return code.toUpperCase();
+  }
+
   function verifyWithServer(code) {
-    return fetch("/.netlify/functions/verify-code?code=" + encodeURIComponent(code))
-      .then(function (r) { return r.json(); })
-      .then(function (data) { return { ok: true, valid: !!(data && data.valid) }; })
+    return fetch("/.netlify/functions/verify-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: code })
+    })
+      .then(function (r) {
+        if (!r.ok) return { ok: false, valid: false };
+        return r.json().then(function (data) { return { ok: true, valid: !!(data && data.valid) }; });
+      })
       .catch(function () { return { ok: false, valid: false }; });
   }
 
   function tryUnlock() {
-    var entered = gateInput.value.trim().toUpperCase();
+    var entered = canonicalizeCode(gateInput.value);
     if (!entered) return;
 
     if (entered === MASTER_CODE.toUpperCase()) {
@@ -336,13 +350,15 @@
     var urlParams = new URLSearchParams(window.location.search);
     var urlCode = urlParams.get("code");
     if (urlCode) {
-      urlCode = urlCode.trim().toUpperCase();
+      urlCode = canonicalizeCode(urlCode);
       storedCode = urlCode;
       try { localStorage.setItem(GATE_CODE_KEY, urlCode); } catch (e) {}
       // limpa o código da barra de endereço, por segurança/estética
       try { window.history.replaceState({}, document.title, window.location.pathname); } catch (e) {}
     }
   } catch (e) {}
+
+  if (storedCode) storedCode = canonicalizeCode(storedCode);
 
   if (storedCode && storedCode.toUpperCase() === MASTER_CODE.toUpperCase()) {
     gateEl.classList.add("hidden");
