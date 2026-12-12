@@ -8,34 +8,55 @@ function accessCodesStore() {
   });
 }
 
-// ---------- Códigos de teste (beta) ----------
-// Cada código agora tem sua própria data de validade.
-// Pra adicionar um novo código individual, é só incluir uma linha no objeto abaixo.
-var TRIAL_CODES = {
-  "EKMQ0X88C": "2026-08-14T23:59:59-03:00",
-  "GZHEYZ7NE": "2026-08-14T23:59:59-03:00",
-  "39X3FI61R": "2026-08-14T23:59:59-03:00",
-  "745K75BHV": "2026-08-14T23:59:59-03:00",
-  "UUSTEPS75": "2026-08-14T23:59:59-03:00",
-  "02NER2ZOZ": "2026-08-14T23:59:59-03:00",
-  "A5Z44HNNP": "2026-08-14T23:59:59-03:00",
-  "HH6W205CL": "2026-08-14T23:59:59-03:00",
-  "91H48COU8": "2026-08-14T23:59:59-03:00",
-  "RQ90KBU38": "2026-08-14T23:59:59-03:00",
-  "FJRFQFMEO": "2026-08-14T23:59:59-03:00",
-  "2RCV7B4TM": "2026-08-14T23:59:59-03:00",
-  "E3S8KMQCJ": "2026-08-14T23:59:59-03:00",
-  "DZ7MR4G3B": "2026-08-14T23:59:59-03:00",
-  "TM4ZMSDVT": "2026-08-14T23:59:59-03:00",
-  // Código específico — Mateus (retestando após correções de memória/performance)
-  "Z0C0EKU4I": "2027-09-10T23:59:59-03:00",
-  // Cliente novo — trial 3 dias (compra 24/08)
-  "HP3954601835": "2026-08-27T23:59:59-03:00"
-};
-
 // Códigos privados de suporte/equipe. Configure apenas na Netlify como
 // VMP_PRIVATE_ACCESS_CODES (separados por vírgula); nunca inclua os valores
 // no código publicado.
+
+// ---------- Rate limiting ----------
+// Conta tentativas de verificação que falharam, por IP, no Blobs.
+// Limite generoso; só falhas contam, sucesso zera o contador, e qualquer
+// erro do Blobs libera a passagem (fail-open) para nunca travar comprador
+// legítimo por problema de infraestrutura.
+var RATE_LIMIT_MAX_FAILURES = 30;
+var RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+
+function clientIp(event) {
+  var headers = event.headers || {};
+  var ip = headers["x-nf-client-connection-ip"] || headers["X-Nf-Client-Connection-Ip"] || "";
+  if (!ip) {
+    var forwarded = headers["x-forwarded-for"] || headers["X-Forwarded-For"] || "";
+    ip = String(forwarded).split(",")[0].trim();
+  }
+  return ip || "unknown";
+}
+
+async function rateLimitState(store, ip) {
+  try {
+    var raw = await store.get("ratelimit:" + ip);
+    if (!raw) return { count: 0, windowStart: Date.now() };
+    var state = JSON.parse(raw);
+    if (!state.windowStart || Date.now() - state.windowStart > RATE_LIMIT_WINDOW_MS) {
+      return { count: 0, windowStart: Date.now() };
+    }
+    return state;
+  } catch (e) {
+    return { count: 0, windowStart: Date.now() };
+  }
+}
+
+async function recordFailure(store, ip, state) {
+  try {
+    await store.set("ratelimit:" + ip, JSON.stringify({
+      count: (state.count || 0) + 1,
+      windowStart: state.windowStart || Date.now()
+    }));
+  } catch (e) {}
+}
+
+async function clearFailures(store, ip) {
+  try { await store.delete("ratelimit:" + ip); } catch (e) {}
+}
+
 function isValidPrivateAccessCode(code) {
   var privateCodes = (process.env.VMP_PRIVATE_ACCESS_CODES || "")
     .split(",")
@@ -44,11 +65,6 @@ function isValidPrivateAccessCode(code) {
   return privateCodes.indexOf(code) !== -1;
 }
 
-function isValidTrialCode(code) {
-  var expiry = TRIAL_CODES[code];
-  if (!expiry) return false;
-  return new Date() <= new Date(expiry);
-}
 
 // ---------- Códigos Paddle ----------
 // IDs de transação do Paddle são minúsculos e sensíveis a maiúsculas
@@ -179,6 +195,21 @@ exports.handler = async function (event) {
     return { statusCode: 400, headers: corsHeaders, body: JSON.stringify({ valid: false, error: "missing code" }) };
   }
   var store = accessCodesStore();
+  var ip = clientIp(event);
+  var limitState = await rateLimitState(store, ip);
+  if (limitState.count >= RATE_LIMIT_MAX_FAILURES) {
+    return { statusCode: 429, headers: corsHeaders, body: JSON.stringify({ valid: false, error: "rate_limited" }) };
+  }
+  async function fail(extra) {
+    await recordFailure(store, ip, limitState);
+    var payload = { valid: false };
+    if (extra) payload.reason = extra;
+    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify(payload) };
+  }
+  async function succeed(payload) {
+    await clearFailures(store, ip);
+    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify(payload) };
+  }
   // 1) Compras Paddle: o código é o ID da transação (txn_...).
   if (isPaddleTransactionId(code)) {
     var existingRaw = await store.get(code);
@@ -190,7 +221,7 @@ exports.handler = async function (event) {
     var cacheFresh = existing && existing.provider === "paddle" && existing.status === "active" &&
       checkedAt && (Date.now() - checkedAt) < PADDLE_RECHECK_MS;
     if (cacheFresh) {
-      return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, plan: "paddle", provider: "paddle" }) };
+      return succeed({ valid: true, plan: "paddle", provider: "paddle" });
     }
     var paddleResult = await verifyPaddleTransaction(code);
     if (paddleResult.outcome === "unavailable") {
@@ -198,7 +229,7 @@ exports.handler = async function (event) {
     }
     if (paddleResult.outcome !== "valid") {
       if (existingRaw) await store.delete(code);
-      return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: false }) };
+      return fail();
     }
     var paddleRecord = {
       provider: "paddle",
@@ -211,30 +242,23 @@ exports.handler = async function (event) {
       videosThisMonth: existing && typeof existing.videosThisMonth === "number" ? existing.videosThisMonth : 0
     };
     await store.set(code, JSON.stringify(paddleRecord));
-    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, plan: "paddle", provider: "paddle" }) };
+    return succeed({ valid: true, plan: "paddle", provider: "paddle" });
   }
   // 2) Confere o código privado e os códigos de teste antes do banco de dados.
   if (isValidPrivateAccessCode(code)) {
-    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, plan: "private" }) };
-  }
-  if (isValidTrialCode(code)) {
-    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: true, trial: true, plan: "trial" }) };
+    return succeed({ valid: true, plan: "private" });
   }
   // 3) Confere os códigos de compras reais (Hotmart), guardados no Blobs
   var raw = await store.get(code);
   if (!raw) {
-    return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: false }) };
+    return fail();
   }
   var record = JSON.parse(raw);
   if (record.plan === "annual" && record.expiresAt) {
     if (new Date() > new Date(record.expiresAt)) {
       await store.delete(code);
-      return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ valid: false, reason: "expired" }) };
+      return fail("expired");
     }
   }
-  return {
-    statusCode: 200,
-    headers: corsHeaders,
-    body: JSON.stringify({ valid: true, plan: record.plan || "unknown" })
-  };
+  return succeed({ valid: true, plan: record.plan || "unknown" });
 };

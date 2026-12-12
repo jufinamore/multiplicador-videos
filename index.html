@@ -277,7 +277,6 @@
   "use strict";
 
   // ---------- Access gate ----------
-  var MASTER_CODE = "JUFAMILIA2026";
   var GATE_CODE_KEY = "vmp_code";
 
   var gateEl = document.getElementById("gate");
@@ -320,11 +319,6 @@
     var entered = canonicalizeCode(gateInput.value);
     if (!entered) return;
 
-    if (entered === MASTER_CODE.toUpperCase()) {
-      unlock(entered);
-      return;
-    }
-
     gateBtn.disabled = true;
     gateBtn.textContent = "Verificando...";
     gateErr.textContent = "";
@@ -360,9 +354,7 @@
 
   if (storedCode) storedCode = canonicalizeCode(storedCode);
 
-  if (storedCode && storedCode.toUpperCase() === MASTER_CODE.toUpperCase()) {
-    gateEl.classList.add("hidden");
-  } else if (storedCode) {
+  if (storedCode) {
     gateEl.classList.add("hidden");
     verifyWithServer(storedCode).then(function (result) {
       if (result.ok && !result.valid) {
