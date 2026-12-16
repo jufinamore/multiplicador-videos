@@ -29,10 +29,10 @@ function getExpiresAt(plan) {
   return null;
 }
 
-// Validade do trial: 3 dias a partir de agora
+// Validade do trial: 7 dias a partir de agora
 function getTrialExpiresAt() {
   var exp = new Date();
-  exp.setDate(exp.getDate() + 3);
+  exp.setDate(exp.getDate() + 7);
   return exp.toISOString();
 }
 
@@ -115,7 +115,7 @@ exports.handler = async function (event) {
   var codeKey = String(transaction).trim().toUpperCase();
 
   // 1) TRIAL — reconhece pelo nome do evento OU pelos dados da compra.
-  //    Grava o código com validade de 3 dias, pra o cliente entrar no portal na hora.
+  //    Grava o código com validade de 7 dias, pra o cliente entrar no portal na hora.
   var isTrialEvent = TRIAL_EVENTS.indexOf(eventType) !== -1;
   var isApprovedButTrial = (APPROVED_EVENTS.indexOf(eventType) !== -1) && looksLikeTrial(purchase);
 
